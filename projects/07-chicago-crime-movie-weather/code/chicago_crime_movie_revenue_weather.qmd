@@ -1,0 +1,854 @@
+---
+title: "Chicago Crime, Movie Revenue, and Weather"
+subtitle: "Assignment questions 1–5"
+format:
+  html:
+    theme: default
+    toc: true
+    embed-resources: true
+    code-fold: true
+    code-summary: "Show R code"
+    fig-width: 9
+    fig-height: 6
+execute:
+  message: false
+params:
+  crime_file: ""
+  movie_file: "Box_Office_Mojo_Daily.csv"
+  weather_file: "chicago_weather.csv"
+  cpi_file: "CPIAUCNS.csv"
+  crime_table: ""
+  date_column: ""
+  crime_type_column: ""
+  iucr_column: ""
+  refresh_weather: true
+---
+
+```{r}
+#| label: setup
+#| include: false
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+
+movie_file <- params$movie_file
+weather_file <- params$weather_file
+cpi_file <- params$cpi_file
+results_dir <- "chicago_results"
+start_date <- as.Date("2010-01-01")
+crime_types <- c("ASSAULT", "BURGLARY", "ROBBERY", "HOMICIDE")
+
+rank_cor <- function(x, y) {
+  paired <- complete.cases(x, y)
+  if (n_distinct(x[paired]) < 2L || n_distinct(y[paired]) < 2L) return(NA_real_)
+  cor(x[paired], y[paired], method = "spearman")
+}
+
+describe_rank <- function(data, rho_col, label) {
+  valid <- data[is.finite(data[[rho_col]]), , drop = FALSE]
+  if (nrow(valid) == 0L) {
+    return(paste("The available", label, "data have no defined rank correlation."))
+  }
+  strongest <- valid[abs(valid[[rho_col]]) == max(abs(valid[[rho_col]])), ]
+  counted <- paste0(
+    tools::toTitleCase(tolower(strongest$PrimaryType)),
+    " (rho = ", sprintf("%.2f", strongest[[rho_col]]), ")"
+  )
+  paste0("The largest absolute ", label, " correlation is for ",
+         paste(counted, collapse = " and "), ".")
+}
+```
+
+# 1. Obtain and check Chicago weather data
+
+I use NOAA Daily Summaries for Chicago O’Hare International Airport (USW00094846) from January 1, 2010 through the latest date available in the CSV. Daily high and low temperatures are in degrees Fahrenheit, and precipitation is in inches. [NOAA station details](https://www.ncei.noaa.gov/cdo-web/datasets/GHCND/stations/GHCND:USW00094846/detail)
+
+```{r}
+#| label: obtain-weather
+#| output: false
+weather_columns <- c("DATE", "TMAX", "TMIN", "PRCP")
+weather_end <- Sys.Date()
+
+clean_weather <- function(x) {
+  if (!all(weather_columns %in% names(x))) {
+    stop("Expected the DATE, TMAX, TMIN, and PRCP columns.")
+  }
+  x <- x[weather_columns]
+  x$DATE <- as.Date(x$DATE, format = "%Y-%m-%d")
+  if (anyNA(x$DATE)) stop("The weather file contains an unreadable date.")
+  x <- x |> filter(between(DATE, start_date, weather_end)) |> arrange(DATE)
+  if (nrow(x) == 0L) stop("No daily weather observations in the requested range.")
+
+  for (name in weather_columns[-1L]) {
+    values <- as.numeric(as.character(x[[name]]))
+    if (any(is.na(values) & !is.na(x[[name]]))) {
+      stop("Non-numeric values in ", name, ".")
+    }
+    x[[name]] <- values
+  }
+
+  stopifnot(
+    anyDuplicated(x$DATE) == 0L,
+    all(x$TMAX >= x$TMIN, na.rm = TRUE),
+    all(x$PRCP >= 0, na.rm = TRUE)
+  )
+  x
+}
+
+try_weather <- function(label, read_data) {
+  tryCatch(
+    clean_weather(read_data()),
+    error = function(e) {
+      warning(label, " unavailable. ", conditionMessage(e), call. = FALSE)
+      NULL
+    }
+  )
+}
+
+read_noaa_archive <- function(input) {
+  observations <- read.csv(
+    input,
+    header = FALSE,
+    col.names = c("STATION", "DATE", "ELEMENT", "VALUE",
+                  "MFLAG", "QFLAG", "SFLAG", "OBS_TIME"),
+    colClasses = "character",
+    na.strings = c("", "NA", "-9999")
+  )
+
+  observations |>
+    filter(STATION == "USW00094846", ELEMENT %in% weather_columns[-1L]) |>
+    transmute(
+      DATE = as.Date(DATE, format = "%Y%m%d"),
+      ELEMENT,
+      value = if_else(is.na(QFLAG) | trimws(QFLAG) == "",
+                      as.numeric(VALUE), NA_real_)
+    ) |>
+    filter(between(DATE, start_date, weather_end)) |>
+    pivot_wider(names_from = ELEMENT, values_from = value) |>
+    transmute(
+      DATE,
+      TMAX = TMAX * 0.18 + 32,
+      TMIN = TMIN * 0.18 + 32,
+      PRCP = PRCP / 254
+    )
+}
+
+merge_weather <- function(saved, update) {
+  if (is.null(update)) return(saved)
+  if (is.null(saved)) return(update)
+  new_match <- match(saved$DATE, update$DATE)
+  for (name in weather_columns[-1L]) {
+    saved[[name]] <- coalesce(saved[[name]], update[[name]][new_match])
+  }
+  clean_weather(bind_rows(saved, filter(update, !DATE %in% saved$DATE)))
+}
+
+missing_weather_days <- function(x) {
+  calendar <- seq(start_date, max(x$DATE), by = "day")
+  calendar[!calendar %in% x$DATE]
+}
+
+weather_csv <- if (file.exists(weather_file)) {
+  try_weather("Saved weather CSV", function() read.csv(weather_file))
+} else if (exists("weather_raw") && is.data.frame(weather_raw)) {
+  try_weather("Weather data already loaded in R", function() weather_raw)
+} else {
+  NULL
+}
+saved_weather <- weather_csv
+
+# Request recent observations when a previous CSV ends early.
+needs_refresh <- function(x) {
+  is.null(x) || max(x$DATE) < weather_end - 1L || length(missing_weather_days(x)) > 0L
+}
+needs_archive <- function(x) {
+  is.null(x) || max(x$DATE) < weather_end - 30L || length(missing_weather_days(x)) > 0L
+}
+
+if (is.null(weather_csv) || (params$refresh_weather && needs_refresh(weather_csv))) {
+  fetch_start <- if (is.null(weather_csv) || length(missing_weather_days(weather_csv))) {
+    start_date
+  } else {
+    max(weather_csv$DATE) + 1L
+  }
+  noaa_url <- paste0(
+    "https://www.ncei.noaa.gov/access/services/data/v1",
+    "?dataset=daily-summaries&stations=USW00094846",
+    "&startDate=", fetch_start, "&endDate=", weather_end,
+    "&dataTypes=TMAX,TMIN,PRCP&units=standard&format=csv"
+  )
+  updated <- try_weather("NOAA Daily Summaries service", function() read.csv(noaa_url))
+  weather_csv <- merge_weather(weather_csv, updated)
+}
+
+if (is.null(weather_csv) || (params$refresh_weather && needs_archive(weather_csv))) {
+  updated <- try_weather("NOAA station archive", function() {
+    archive_file <- tempfile(fileext = ".csv.gz")
+    on.exit(unlink(archive_file), add = TRUE)
+    download.file(
+      "https://www.ncei.noaa.gov/pub/data/ghcn/daily/by_station/USW00094846.csv.gz",
+      archive_file, mode = "wb", quiet = TRUE
+    )
+    read_noaa_archive(archive_file)
+  })
+  weather_csv <- merge_weather(weather_csv, updated)
+}
+
+if (is.null(weather_csv) || (params$refresh_weather && needs_archive(weather_csv))) {
+  updated <- try_weather("NOAA public AWS archive", function() {
+    read_noaa_archive(
+      "https://noaa-ghcn-pds.s3.amazonaws.com/csv/by_station/USW00094846.csv"
+    )
+  })
+  weather_csv <- merge_weather(weather_csv, updated)
+}
+if (is.null(weather_csv)) {
+  stop("Download the O'Hare Daily Summaries in standard U.S. units and save them as ",
+       weather_file, ".")
+}
+
+if (!file.exists(weather_file) || !identical(weather_csv, saved_weather)) {
+  write.csv(weather_csv, weather_file, row.names = FALSE)
+}
+
+# Read the actual CSV for the assignment and inspect its coverage.
+weather_raw <- read.csv(weather_file)
+weather <- clean_weather(weather_raw) |> rename(Date = DATE)
+
+weather_range <- range(weather$Date)
+if (weather_range[2L] < weather_end - 30L) {
+  warning("The weather CSV ends on ", format(weather_range[2L]),
+          ". Check the NOAA station page for newer observations.", call. = FALSE)
+}
+```
+
+The CSV covers **`r format(weather_range[1L])` through `r format(weather_range[2L])`** and contains `r format(nrow(weather), big.mark = ",")` dated rows. From January 1, 2010 through the last date in the CSV, `r length(missing_weather_days(weather_csv))` calendar dates are absent. The table reports missing measurements within the dates the CSV contains.
+
+```{r}
+#| label: check-weather
+describe_weather <- function(values, statistic) {
+  if (all(is.na(values))) return(NA_real_)
+  statistic(values, na.rm = TRUE)
+}
+daily_weather <- weather[c("TMAX", "TMIN", "PRCP")]
+weather_summary <- tibble(
+  Measure = c("Maximum temperature (F)", "Minimum temperature (F)", "Precipitation (inches)"),
+  Minimum = vapply(daily_weather, describe_weather, numeric(1), statistic = min),
+  Median = vapply(daily_weather, describe_weather, numeric(1), statistic = median),
+  Mean = vapply(daily_weather, describe_weather, numeric(1), statistic = mean),
+  Maximum = vapply(daily_weather, describe_weather, numeric(1), statistic = max),
+  Missing = colSums(is.na(daily_weather))
+)
+knitr::kable(weather_summary, digits = 3, caption = "Daily weather values and missing measurements")
+```
+
+The checks compare the daily high and low, look for negative precipitation, and check for duplicate dates.
+
+# 2. Dahl and Della Vigna
+
+Dahl and Della Vigna studied same-day assaults and found fewer assaults on days with larger audiences for violent movies. I use their same-day comparison to motivate pairing daily box-office revenue with daily Chicago crime counts. Their study measures attendance by film violence rating. The analysis below uses the total reported revenue in the supplied movie charts. [Dahl and Della Vigna (2009)](https://eml.berkeley.edu/~webfac/dellavigna/e101a_f09/moviescrimeQJEProofs2009.pdf)
+
+# 3. Movie revenue and crime
+
+## 3.1. Create the daily dataset
+
+The dataset pairs assault, burglary, robbery, and homicide records with the same date’s box-office revenue. Each row represents one date and one crime category. I sum the reported revenue on each daily chart and use monthly U.S. CPI-U to express `grossAdj` in January 2010 dollars. [BLS CPI-U series from FRED](https://fred.stlouisfed.org/series/CPIAUCNS)
+
+```{r}
+#| label: daily-movie-crime-data
+#| output: false
+crime_matches <- list.files(
+  pattern = "^dataChicago.*[.]RData$",
+  ignore.case = TRUE,
+  full.names = TRUE
+)
+
+
+crime_file <- params$crime_file
+if (!nzchar(crime_file)) {
+  if (length(crime_matches) != 1L) {
+    stop("Set crime_file in the report parameters to the exact .RData filename in your homework folder.",
+         call. = FALSE)
+  }
+  crime_file <- crime_matches[[1L]]
+}
+if (!grepl("[.]RData$", crime_file, ignore.case = TRUE)) {
+  stop("Choose the Chicago crime .RData file for the crime_file parameter.", call. = FALSE)
+}
+
+input_files <- c(crime_file, movie_file, weather_file)
+missing_files <- input_files[!file.exists(input_files)]
+if (length(missing_files) > 0) {
+  stop("Missing from ", getwd(), " — ", paste(missing_files, collapse = ", "))
+}
+
+parse_day <- function(x) {
+  if (inherits(x, "Date")) return(x)
+  x <- trimws(as.character(x))
+  day <- as.Date(x, format = "%Y-%m-%d")
+  us <- grepl("^[0-9]{1,2}/[0-9]{1,2}/[0-9]{4}", x)
+  compact <- grepl("^[0-9]{8}$", x)
+  day[us] <- as.Date(x[us], format = "%m/%d/%Y")
+  day[compact] <- as.Date(x[compact], format = "%Y%m%d")
+  day
+}
+
+# Load incident records and the separate IUCR category lookup.
+crime_env <- new.env()
+loaded <- load(crime_file, envir = crime_env)
+saved_objects <- mget(loaded, envir = crime_env)
+
+find_tables <- function(x, label, depth) {
+  if (isS4(x)) {
+    data <- attr(x, "data", exact = TRUE)
+    if (is.data.frame(data)) return(setNames(list(data), label))
+  }
+  if (is.data.frame(x) || (is.matrix(x) && !is.null(colnames(x)))) {
+    return(setNames(list(x), label))
+  }
+  if (!is.list(x) || depth == 0L) return(list())
+
+  named_columns <- length(x) >= 2L && !is.null(names(x)) &&
+    all(vapply(x, function(col) is.atomic(col) && is.null(dim(col)), logical(1))) &&
+    length(unique(lengths(x))) == 1L
+  if (named_columns) return(setNames(list(x), label))
+
+  labels <- names(x)
+  if (is.null(labels)) labels <- as.character(seq_along(x))
+  do.call(c, lapply(seq_along(x), function(i) {
+    find_tables(x[[i]], paste0(label, "$", labels[i]), depth - 1L)
+  }))
+}
+
+pick <- function(choices, title, parameter = NULL, available = choices) {
+  if (!is.null(parameter) && nzchar(params[[parameter]])) {
+    requested <- params[[parameter]]
+    exact <- available[available == requested]
+    if (length(exact) == 1L) return(exact[[1L]])
+
+    short <- available[sub("^.*[$]", "", available) == requested]
+    if (length(short) == 1L) return(short[[1L]])
+    stop("The ", parameter, " parameter did not identify a unique value. Available values are ",
+         paste(available, collapse = ", "), ".", call. = FALSE)
+  }
+  if (length(choices) == 1L) return(choices[[1L]])
+  parameter_note <- if (is.null(parameter)) "" else paste0(" Set the ", parameter, " parameter.")
+  stop(title, ".", parameter_note, " Available choices are ",
+       paste(available, collapse = ", "), ".", call. = FALSE)
+}
+
+column_key <- function(x) gsub("[^[:alnum:]]", "", tolower(x))
+table_headers <- function(x) if (is.matrix(x)) colnames(x) else names(x)
+match_headers <- function(x, aliases) {
+  headers <- table_headers(x)
+  headers[column_key(headers) %in% aliases]
+}
+
+date_aliases <- c(
+  "date", "incidentdate", "crimedate", "occurrencedate", "offensedate",
+  "dateoccurred", "occurredondate", "occurredon", "occurredat",
+  "dateofoccurrence", "dateofincident", "datetime", "incidentdatetime",
+  "occurrencedatetime", "offensedatetime", "crimedatetime", "ymd", "timestamp"
+)
+type_aliases <- c(
+  "primarytype", "primarydescription", "primarydesc", "crimetype",
+  "crimecategory", "offensetype", "offensecategory", "primaryoffense",
+  "primarycrimetype"
+)
+iucr_aliases <- c("iucr", "iucrcode", "chicagoiucr")
+
+is_date_table <- function(x) {
+  length(match_headers(x, date_aliases)) > 0L ||
+    all(c("year", "month", "day") %in% column_key(table_headers(x)))
+}
+
+tables <- find_tables(saved_objects, "workspace", 3L)
+if (length(tables) == 0L) {
+  print(lapply(saved_objects, class))
+  stop("No table was found in the crime file. See the saved objects above.", call. = FALSE)
+}
+
+lookup_by_name <- grepl("(^|[$])iucrlookup$", names(tables), ignore.case = TRUE)
+lookup_by_columns <- vapply(tables, function(x) {
+  length(match_headers(x, iucr_aliases)) == 1L &&
+    length(match_headers(x, type_aliases)) == 1L &&
+    !is_date_table(x)
+}, logical(1))
+lookup_names <- names(tables)[lookup_by_name | lookup_by_columns]
+incident_names <- setdiff(names(tables), lookup_names)
+
+if (length(incident_names) == 0L) {
+  print(lapply(tables, table_headers))
+  stop("The file contains a crime-code lookup. The incident table with dates and codes is required.",
+       call. = FALSE)
+}
+
+recognized_incidents <- incident_names[vapply(tables[incident_names], function(x) {
+  is_date_table(x) &&
+    length(match_headers(x, c(type_aliases, iucr_aliases))) > 0L
+}, logical(1))]
+incident_name <- pick(
+  if (length(recognized_incidents)) recognized_incidents else incident_names,
+  "Choose the table containing individual Chicago crime records",
+  "crime_table", incident_names
+)
+incidents <- tables[[incident_name]]
+if (is.matrix(incidents)) incidents <- as.data.frame(incidents)
+
+date_choices <- match_headers(incidents, date_aliases)
+headers <- table_headers(incidents)
+keys <- column_key(headers)
+if (!nzchar(params$date_column) && length(date_choices) == 0L &&
+    all(c("year", "month", "day") %in% keys)) {
+  year <- as.integer(as.character(incidents[[headers[match("year", keys)]]]))
+  month <- as.integer(as.character(incidents[[headers[match("month", keys)]]]))
+  day <- as.integer(as.character(incidents[[headers[match("day", keys)]]]))
+  date_values <- sprintf("%04d-%02d-%02d", year, month, day)
+  date_source <- "Year, Month, and Day"
+} else {
+  date_source <- pick(
+    if (length(date_choices)) date_choices else headers,
+    "Choose the column with the date the crime occurred", "date_column", headers
+  )
+  date_values <- incidents[[date_source]]
+}
+incident_dates <- parse_day(date_values)
+
+clean_type <- function(x) {
+  type <- toupper(trimws(as.character(x)))
+  type[!nzchar(type)] <- NA_character_
+  type
+}
+
+clean_iucr <- function(x) {
+  code <- sub("^0+", "", toupper(trimws(as.character(x))))
+  code[!nzchar(code)] <- NA_character_
+  code
+}
+
+type_cols <- match_headers(incidents, type_aliases)
+code_cols <- match_headers(incidents, iucr_aliases)
+if (nzchar(params$crime_type_column)) {
+  type_cols <- pick(type_cols, "Choose the primary crime category", "crime_type_column", headers)
+}
+if (nzchar(params$iucr_column)) {
+  code_cols <- pick(code_cols, "Choose the incident IUCR column", "iucr_column", headers)
+}
+if (length(type_cols) == 0L && length(code_cols) == 0L) {
+  type_cols <- pick(
+    setdiff(headers, date_source),
+    "Choose the column with crime categories such as ASSAULT or BURGLARY", "crime_type_column"
+  )
+}
+type_col <- if (length(type_cols)) pick(type_cols, "Choose the primary crime category", "crime_type_column", headers) else NULL
+incident_types <- if (is.null(type_col)) {
+  rep(NA_character_, length(incident_dates))
+} else {
+  clean_type(incidents[[type_col]])
+}
+type_source <- type_col
+
+if (length(code_cols) > 0L && anyNA(incident_types)) {
+  if (length(lookup_names) == 0L && is.null(type_col)) {
+    stop("The incident table uses IUCR codes. A lookup with IUCR and primary category is required.",
+         call. = FALSE)
+  }
+
+  if (length(lookup_names) > 0L) {
+    named_lookups <- names(tables)[lookup_by_name]
+    lookup_name <- pick(
+      if (length(named_lookups)) named_lookups else lookup_names,
+      "Choose the IUCR lookup table"
+    )
+    lookup <- tables[[lookup_name]]
+    if (is.matrix(lookup)) lookup <- as.data.frame(lookup)
+    code_col <- pick(code_cols, "Choose the incident IUCR column", "iucr_column", headers)
+    lookup_code_col <- pick(match_headers(lookup, iucr_aliases), "Choose lookup IUCR column")
+    lookup_type_col <- pick(match_headers(lookup, type_aliases), "Choose lookup category column")
+
+    mapping <- tibble(
+      IUCR = clean_iucr(lookup[[lookup_code_col]]),
+      PrimaryType = clean_type(lookup[[lookup_type_col]])
+    ) |>
+      filter(!is.na(IUCR), !is.na(PrimaryType)) |>
+      distinct()
+    conflicting <- unique(mapping$IUCR[duplicated(mapping$IUCR)])
+    mapping <- mapping |> filter(!IUCR %in% conflicting)
+
+    missing_type <- is.na(incident_types)
+    codes <- clean_iucr(incidents[[code_col]][missing_type])
+    incident_types[missing_type] <- mapping$PrimaryType[match(codes, mapping$IUCR)]
+    type_source <- paste(c(type_col, paste0(lookup_name, " matched by IUCR")), collapse = " and ")
+    if (any(codes %in% conflicting)) {
+      warning(sum(codes %in% conflicting), " incident records have an IUCR code with multiple categories.")
+    }
+  }
+}
+
+message("Crime records from ", incident_name, ". Date from ", date_source,
+        ". Category from ", type_source, ".")
+crimes <- tibble(Date = incident_dates, PrimaryType = incident_types)
+
+if (anyNA(crimes$Date)) {
+  warning(sum(is.na(crimes$Date)), " crime records have missing or unreadable dates.")
+}
+
+crimes <- crimes |> filter(Date >= start_date, Date <= Sys.Date())
+if (nrow(crimes) == 0) {
+  print(head(date_values, 3L))
+  stop("The selected date column has no readable incident dates from 2010 onward.")
+}
+
+unclassified <- sum(is.na(crimes$PrimaryType))
+if (unclassified > 0L) {
+  warning(unclassified, " incident records in the analysis period have no resolved category.")
+}
+
+missing_types <- setdiff(crime_types, crimes$PrimaryType)
+if (length(missing_types) > 0) {
+  print(head(sort(table(crimes$PrimaryType), decreasing = TRUE), 12L))
+  stop("Crime categories missing from the selected period — ",
+       paste(missing_types, collapse = ", "))
+}
+
+crime_dates <- unique(crimes$Date[!is.na(crimes$PrimaryType)])
+
+crime_counts <- crimes |>
+  filter(PrimaryType %in% crime_types) |>
+  count(Date, PrimaryType, name = "crimeCount")
+
+crime_daily <- crossing(
+  Date = seq(start_date, max(crime_dates), by = "day"),
+  PrimaryType = crime_types
+) |>
+  left_join(crime_counts, by = c("Date", "PrimaryType")) |>
+  mutate(crimeCount = if_else(
+    Date %in% crime_dates, coalesce(crimeCount, 0L), NA_integer_
+  ))
+
+# Sum the revenue reported for the movies on each day's chart.
+
+movie_raw <- read.csv(movie_file)
+
+stopifnot(all(c("date", "daily_gross") %in% names(movie_raw)))
+if (nrow(movie_raw) == 0) {
+  stop("The movie CSV has no rows. Check Box_Office_Mojo_Coverage.csv.")
+}
+
+movie_titles <- movie_raw |>
+  transmute(Date = parse_day(date), daily_gross)
+
+stopifnot(!anyNA(movie_titles$Date), is.numeric(movie_titles$daily_gross))
+
+movie_daily <- movie_titles |>
+  filter(Date >= start_date, Date <= Sys.Date()) |>
+  group_by(Date) |>
+  summarise(
+    n_titles = n(),
+    n_missing_gross = sum(is.na(daily_gross)),
+    grossNominal = if (n_missing_gross == n_titles) NA_real_
+    else sum(daily_gross, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+# Convert the daily totals to January 2010 dollars.
+
+cpi_url <- paste0(
+  "https://fred.stlouisfed.org/graph/fredgraph.csv",
+  "?id=CPIAUCNS&cosd=2010-01-01"
+)
+cpi_source <- if (file.exists(cpi_file)) cpi_file else cpi_url
+
+cpi_raw <- tryCatch(
+  read.csv(cpi_source, na.strings = c("", ".", "NA")),
+  error = function(e) {
+    stop("CPI data could not be read. Download the CPIAUCNS series from FRED as ",
+         cpi_file, " and place it beside the report. ", conditionMessage(e), call. = FALSE)
+  }
+)
+stopifnot("CPIAUCNS" %in% names(cpi_raw))
+
+cpi <- tibble(
+  month = as.Date(cpi_raw[[1L]]),
+  index = cpi_raw$CPIAUCNS
+)
+base_cpi <- cpi$index[cpi$month == start_date]
+
+stopifnot(
+  !anyNA(cpi$month),
+  anyDuplicated(cpi$month) == 0,
+  is.numeric(cpi$index),
+  all(cpi$index > 0, na.rm = TRUE),
+  length(base_cpi) == 1L,
+  is.finite(base_cpi)
+)
+
+movie_daily <- movie_daily |>
+  mutate(month = as.Date(format(Date, "%Y-%m-01"))) |>
+  left_join(cpi, by = "month") |>
+  mutate(grossAdj = grossNominal * base_cpi / index) |>
+  select(Date, n_titles, n_missing_gross, grossNominal, grossAdj) |>
+  arrange(Date)
+
+message("Chart dates with missing movie grosses: ", sum(movie_daily$n_missing_gross > 0))
+message("Chart dates with reported gross but no CPI: ",
+        sum(!is.na(movie_daily$grossNominal) & is.na(movie_daily$grossAdj)))
+
+movie_crime <- crime_daily |>
+  left_join(select(movie_daily, Date, grossAdj), by = "Date") |>
+  select(Date, PrimaryType, grossAdj, crimeCount)
+```
+
+The first eight rows are shown below. The full dataset is saved as `chicago_results/movie_crime.csv`. A missing daily gross or price index appears as a missing adjusted revenue value.
+
+```{r}
+#| label: view-movie-and-crime
+knitr::kable(head(movie_crime, 8L), digits = 2, caption = "First eight daily movie and crime rows")
+```
+
+## 3.2. Compare the relationship across crime types
+
+The table reports the number of paired dates and Spearman’s rank correlation for each crime type. Positive values indicate that higher revenue and higher crime counts tend to occur together. Negative values indicate that higher revenue tends to coincide with lower crime counts.
+
+```{r}
+#| label: movie-revenue-and-crime
+#| fig-alt: "Scatterplots of daily adjusted box-office revenue and reported crime counts for each selected crime type."
+movie_sample <- movie_crime |> filter(!is.na(grossAdj), !is.na(crimeCount))
+
+if (nrow(movie_sample) == 0) {
+  warning("No overlapping dates with crime and adjusted gross.")
+}
+
+movie_summary <- movie_sample |>
+  group_by(PrimaryType) |>
+  summarise(n_days = n(), rho = rank_cor(grossAdj, crimeCount), .groups = "drop") |>
+  arrange(desc(abs(rho)))
+
+movie_by_weekday <- movie_sample |>
+  mutate(weekday = weekdays(Date)) |>
+  group_by(PrimaryType, weekday) |>
+  summarise(n_days = n(), rho = rank_cor(grossAdj, crimeCount), .groups = "drop")
+
+movie_plot <- ggplot(movie_sample, aes(grossAdj / 1e6, crimeCount)) +
+  geom_point(alpha = 0.2, size = 1, color = "#245C83") +
+  facet_wrap(vars(PrimaryType), scales = "free_y") +
+  labs(title = "Question 3.2. Movie revenue and crime by type",
+       x = "Daily box-office revenue (millions of January 2010 dollars)",
+       y = "Reported crimes per day") +
+  theme_minimal()
+
+if (nrow(movie_summary)) {
+  knitr::kable(movie_summary, digits = 3, caption = "Daily movie revenue and crime by category")
+}
+if (nrow(movie_sample)) {
+  print(movie_plot)
+}
+```
+
+`r describe_rank(movie_summary, "rho", "movie-revenue")`
+
+# 4. Cohn
+
+Cohn’s review found that assault and burglary tended to increase with temperature through about 85°F. The evidence for homicide was mixed, and the studies showed little temperature association for robbery. For rainfall, the assault findings varied across studies and homicide generally showed little relationship. These patterns guide the comparisons in Question 5. [Cohn (1990)](https://ariccio.com/wp-content/uploads/2013/08/weather-and-crime.pdf)
+
+# 5. Weather and crime
+
+The weather and crime dataset joins the daily crime counts to O’Hare observations by date. Both weather comparisons use this dataset and the available measurements for their respective variables.
+
+```{r}
+#| label: daily-weather-crime-data
+weather_crime <- crime_daily |>
+  left_join(weather, by = "Date") |>
+  select(Date, PrimaryType, TMAX, TMIN, PRCP, crimeCount)
+
+weather_sample <- weather_crime |> filter(!is.na(crimeCount))
+```
+
+## 5.1. Does crime vary with precipitation?
+
+I compare mean crime records per day across three groups of precipitation measured in inches. The number of days in each group is shown alongside the mean.
+
+```{r}
+#| label: precipitation-and-crime
+#| fig-alt: "Bar charts of mean daily crime counts across three daily precipitation groups, shown by crime type."
+precip_summary <- weather_sample |>
+  filter(!is.na(PRCP)) |>
+  mutate(precip_band = cut(
+    PRCP, c(-Inf, 0, 0.25, Inf),
+    labels = c("0", "(0, 0.25]", ">0.25")
+  )) |>
+  group_by(PrimaryType, precip_band) |>
+  summarise(n_days = n(), mean_count = mean(crimeCount), .groups = "drop")
+
+precip_plot <- ggplot(precip_summary, aes(precip_band, mean_count)) +
+  geom_col(fill = "#245C83") +
+  facet_wrap(vars(PrimaryType), scales = "free_y") +
+  labs(title = "Question 5.1. Crime and precipitation",
+       x = "Daily precipitation (inches)", y = "Mean crimes per day") +
+  theme_minimal()
+
+if (nrow(precip_summary)) {
+  knitr::kable(precip_summary, digits = 2, caption = "Mean daily crime counts by precipitation group")
+} else {
+  knitr::asis_output("The input files share zero dates with both crime counts and precipitation data.")
+}
+if (nrow(precip_summary)) {
+  print(precip_plot)
+}
+```
+
+## 5.2. Does crime vary with temperature?
+
+I group days by their maximum temperature in degrees Fahrenheit and report the mean count within each group. An interval such as 75–85 includes days above 75°F through 85°F.
+
+```{r}
+#| label: temperature-and-crime
+#| fig-alt: "Bar charts of mean daily crime counts across bands of daily high temperature, shown by crime type."
+temp_summary <- weather_sample |>
+  filter(!is.na(TMAX)) |>
+  mutate(temp_band = cut(
+    TMAX, c(-Inf, 32, 50, 65, 75, 85, 95, Inf),
+    labels = c("<=32", "32-50", "50-65", "65-75", "75-85", "85-95", ">95")
+  )) |>
+  group_by(PrimaryType, temp_band) |>
+  summarise(n_days = n(), mean_count = mean(crimeCount), .groups = "drop")
+
+temp_plot <- ggplot(temp_summary, aes(temp_band, mean_count)) +
+  geom_col(fill = "#AA482D") +
+  facet_wrap(vars(PrimaryType), scales = "free_y") +
+  labs(title = "Question 5.2. Crime and temperature",
+       x = "Daily maximum temperature (degrees F)", y = "Mean crimes per day") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 40, hjust = 1))
+
+if (nrow(temp_summary)) {
+  knitr::kable(temp_summary, digits = 2, caption = "Mean daily crime counts by daily high temperature")
+} else {
+  knitr::asis_output("The input files share zero dates with both crime counts and temperature data.")
+}
+if (nrow(temp_summary)) {
+  print(temp_plot)
+}
+```
+
+## 5.3. Compare crime types and assess Cohn’s findings
+
+The daily weather and crime dataset is saved as `chicago_results/weather_crime.csv`. Its first eight rows are shown below.
+
+```{r}
+#| label: view-weather-and-crime
+knitr::kable(head(weather_crime, 8L), digits = 3, caption = "First eight daily weather and crime rows")
+```
+
+The correlations summarize how the recorded counts vary with maximum temperature and precipitation. Compare the sign and absolute size across crime types, and check the means and sample sizes in Questions 5.1 and 5.2.
+
+```{r}
+#| label: compare-crime-categories
+weather_strength <- weather_sample |>
+  group_by(PrimaryType) |>
+  summarise(
+    n_temp_days = sum(!is.na(TMAX)),
+    temp_rho = rank_cor(TMAX, crimeCount),
+    n_precip_days = sum(!is.na(PRCP)),
+    precip_rho = rank_cor(PRCP, crimeCount),
+    .groups = "drop"
+  )
+
+# Compare precipitation on above-freezing days for the discussion of Cohn.
+
+precip_above_freezing <- weather_sample |>
+  filter(TMIN > 32, !is.na(PRCP)) |>
+  mutate(precip = if_else(PRCP == 0, "Zero", "Above zero")) |>
+  group_by(PrimaryType, precip) |>
+  summarise(n_days = n(), mean_count = mean(crimeCount), .groups = "drop")
+knitr::kable(weather_strength, digits = 3, caption = "Rank correlations of weather and daily crime by category")
+```
+
+`r describe_rank(weather_strength, "temp_rho", "temperature")` `r describe_rank(weather_strength, "precip_rho", "precipitation")`
+
+For the comparison with Cohn’s temperature findings, the next table uses days with a high of 85°F or below. The plot in Question 5.2 shows how the pattern continues at higher temperatures.
+
+```{r}
+#| label: compare-cohn-temperature
+cohn_heat <- weather_sample |>
+  filter(!is.na(TMAX), TMAX <= 85) |>
+  group_by(PrimaryType) |>
+  summarise(n_days = n(), rho_to_85 = rank_cor(TMAX, crimeCount), .groups = "drop")
+cohn_review <- tibble(
+  PrimaryType = crime_types,
+  Cohn = c("Increases with heat", "Increases with heat", "Little association", "Mixed evidence")
+) |>
+  left_join(cohn_heat, by = "PrimaryType")
+knitr::kable(cohn_review, digits = 3, caption = "Temperature patterns in Cohn’s review and Chicago on days at or below 85 F")
+```
+
+NOAA precipitation includes the water equivalent of snow. The next table limits the precipitation comparison to dates when the daily low was above freezing.
+
+```{r}
+#| label: compare-cohn-precipitation
+if (nrow(precip_above_freezing)) {
+  knitr::kable(precip_above_freezing, digits = 2, caption = "Precipitation and mean daily crime counts above freezing")
+} else {
+  cat("The data include zero above-freezing dates with both crime counts and precipitation.")
+}
+```
+
+These associations describe reported Chicago crime counts and may reflect season, weekday, and other factors that vary across dates.
+
+### Dates used
+
+```{r}
+#| label: dates-in-analysis
+date_coverage <- function(analysis, dates) {
+  dates <- sort(unique(dates))
+  tibble(
+    analysis, n_days = length(dates),
+    first_date = first(dates), last_date = last(dates)
+  )
+}
+
+analysis_coverage <- bind_rows(
+  date_coverage("Movie revenue", movie_sample$Date),
+  date_coverage("Precipitation", weather_sample$Date[!is.na(weather_sample$PRCP)]),
+  date_coverage("Temperature", weather_sample$Date[!is.na(weather_sample$TMAX)])
+)
+knitr::kable(analysis_coverage, caption = "Overlapping dates available for each comparison")
+```
+
+```{r}
+#| label: save-results
+#| include: false
+dir.create(results_dir, showWarnings = FALSE)
+
+tables <- list(
+  movie_daily = movie_daily,
+  movie_crime = movie_crime,
+  weather_crime = weather_crime,
+  movie_summary = movie_summary,
+  movie_by_weekday = movie_by_weekday,
+  precip_summary = precip_summary,
+  temp_summary = temp_summary,
+  weather_strength = weather_strength,
+  precip_above_freezing = precip_above_freezing,
+  analysis_coverage = analysis_coverage
+)
+
+for (name in names(tables)) {
+  write.csv(
+    tables[[name]],
+    file.path(results_dir, paste0(name, ".csv")),
+    row.names = FALSE
+  )
+}
+
+plots <- list(movie = movie_plot, precipitation = precip_plot, temperature = temp_plot)
+
+for (name in names(plots)) {
+  if (nrow(plots[[name]]$data) > 0) {
+    ggsave(
+      file.path(results_dir, paste0(name, ".png")),
+      plot = plots[[name]], width = 9, height = 6, dpi = 150
+    )
+  }
+}
+```
