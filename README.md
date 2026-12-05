@@ -23,6 +23,9 @@ One rule for everything, so any project is easy to find later:
 | 03 | [Regular Expressions II — Word Patterns](projects/03-regular-expressions-word-patterns/) | Backreferences and `gsub()` transformations: palindromes, doubled letters, consonant/vowel patterns | Complete |
 | 04 | [NCVS — Assault Victimization](projects/04-ncvs-assault-victimization/) | National Crime Victimization Survey: setting up the NCVS tables in class, then a weighted analysis of assault in the US | Complete |
 | 05 | [Seattle Crime Hotspots](projects/05-seattle-crime-hotspots/) | Seattle Police 2026 offense records mapped two ways: 500 m hexagon rates and a KDE density surface | Complete |
+| 06 | [Box Office Data Sources](projects/06-box-office-data-sources/) | Box Office Mojo scraped and compared with The Numbers: five data-quality tests to decide which daily box office source is more reliable | Complete |
+| 07 | [Chicago Crime, Movie Revenue, and Weather](projects/07-chicago-crime-movie-weather/) | One daily Chicago dataset from 2010: do movie revenue and weather move with crime? Testing Dahl & DellaVigna and Cohn | Complete |
+| 08 | [Philadelphia Police Shootings — Hospital Destinations](projects/08-philadelphia-police-shootings-hospitals/) | PPD officer-involved shootings: which hospital each wounded person was taken to, checked against the nearest hospital | Complete |
 
 More projects are in preparation and will be added with the next numbers.
 
